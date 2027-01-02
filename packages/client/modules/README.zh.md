@@ -191,7 +191,7 @@ bundle 路由随注入的 `webServer` 生命周期注册：服务就绪时注册
 - **替换提供方 row 会留下其模块的两个实例**——替换一个包会丢弃它提供的模块 id，重建后的脚本再重新提供。已经 require 过其中某个 id 的 bundle 保留它拿到的导出，此后物化的 bundle 拿到重建后的模块。因此在已打开的页面中重建 `ui-react` 后，页面会运行两个 React 实例，后一类 bundle 的组件在第一次调用 hook 时失败，直到页面重新加载。
 - **惰性提供会保留已请求的 body**——Host 在内存中保留每个 bundle 与惰性响应计划；脚本或 map body 在首次 `GET` 后保留缓存，HMR 还会保留上一代启动响应。内存仅随客户端实际请求的响应 body 增长，同时保留一代竞态容忍。
 - **从未请求的上一代 map 会读取当前 map 文件**——combo revision 跟踪可执行 bundle，而不跟踪调试产物。若 HMR 在保留的旧 URL 首次收到 map `GET` 前重建 map，该响应会把当前 authored map 与旧 bundle offset 组合；在重建前请求 map 会固定该 URL 的响应。
-- **仅编辑 manifest 不会被察觉**——Host 在包的 Loader 条目启动或重启时读取包 manifest；只编辑 `package.json` 要到下一次条目重启或 Host 重启时才生效。资源路由经 Node 的包配置缓存解析，因此原地修改的 `./assets/*` 导出要等 boot HMR 让该包的缓存失效、或 Host 重启后才生效。
+- **仅编辑 manifest 不会被模块宿主单独察觉**——Host 在包的 Loader 条目启动或重启时读取包 manifest。启用 HMR 时，profile 重新组合会对比已加载包的 manifest，并在解析字段或 `dsh` 声明变化时替换受影响包的模块；若编辑 manifest 时未触发 profile manifest、锁文件或链接包目标变化，则在下一次条目重启或 Host 重启时生效。资源路由经 Node 的包配置缓存解析，因此原地修改的 `./assets/*` 导出要等 HMR 让该包失效、或 Host 重启后才生效。
 - **脚本隔离是不稳定的测试开关**——Realm 是同源 iframe，不是安全边界：隔离 bundle 中的裸 `window`、`document`、计时器与事件目标属于 iframe 自身，因此页面级监听、选区以及针对页面构造器的 `instanceof` 检查观察不到主文档。
 - **入口文件携带的 chunk 没有源码映射**——构建把入口同步引用的 chunk 移进 `client.js`、放在入口之前，这些行在 map 中没有映射，浏览器工具只显示其生成代码。
 - **Desktop 每次显示都重新读取包资源**——Desktop 转发器把每个 `/plugins/` 缓存头改写为 `no-store`，因此不可变的资源响应头到达不了其浏览器缓存。

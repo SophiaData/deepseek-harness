@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2027-01-02-live-profile-package-reconciliation.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2027-01-02-live-profile-package-reconciliation.md
+/agent-note-live-profile-package-reconciliation:
+  en: 378a80367e19de17
+  zh: 950cc93c37f2a337
+/agent-note-live-profile-package-reconciliation/problem:
+  en: f499ca6b4b85e79c
+  zh: 799c5fab1f363f10
+/agent-note-live-profile-package-reconciliation/decision:
+  en: a2b5509d47fc4b19
+  zh: 9f91fee93f30f47c
+/agent-note-live-profile-package-reconciliation/alternatives-considered:
+  en: 705d8c7c895cf749
+  zh: 11b27bbb49641b31
+/agent-note-live-profile-package-reconciliation/consequences:
+  en: 5a25806475a4230c
+  zh: 22d7d8476e62f52c
