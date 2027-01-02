@@ -57,21 +57,26 @@ async function fixture(beforeWatch?: (profile: ProfileContext) => void, overlays
   ] }]
   writeFileSync(profile.patchPath, JSON.stringify(rows))
   let commit: (() => void) | undefined
+  const trace: string[] = []
   const start = watchers.length
   const ctx = await boot('test', join(dir, 'cordis.yml'), readProfilePatches('test', profile), (host) => {
     beforeWatch?.(profile)
     host.provide('profileContext', profile)
+    host.provide('profileTrace', trace)
     host.provide('appReady', { onReady(listener) { commit = listener; return () => { commit = undefined } } })
     host.loader.builtins.timer = Timer
     host.loader.builtins.hmr = Hmr
     host.loader.builtins.probe = { apply(ctx: Context, config: { value: string }) { ctx.provide('profileProbe', config.value) } }
   })
   onTestFinished(async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) })
-  // Profile, home, and overlay patch watches precede the manifest watch.
+  // Profile, home, and overlay patch watches precede the manifest watch; the lockfile watcher follows it.
   const configWatches = watchers.slice(start, start + 3 + overlayPaths.length)
+  const lockfileWatcher = watchers[start + 3 + overlayPaths.length]
+  const lockfilePath = join(dir, 'pnpm-lock.yaml')
   const emit = (index: number, filename: string) => { configWatches[index]!.emit('change', filename) }
+  const emitLockfile = () => { lockfileWatcher!.emit('change', lockfilePath) }
   const drain = () => ctx.hmr.runExclusive(async () => {})
-  return { ctx, profile, dir, home, emit, drain, commit: () => commit?.() }
+  return { ctx, profile, dir, home, trace, lockfilePath, emit, emitLockfile, drain, commit: () => commit?.() }
 }
 
 it('waits for application readiness and applies profile, home and manifest changes', async () => {
@@ -117,7 +122,7 @@ it('applies configuration while a CLI operation holds the package writer lock', 
   })
 })
 
-it('ignores dependency-only manifest changes and reloads a changed bundle list', async () => {
+it('reconciles dependency-only manifest and lockfile changes and reloads a changed bundle list', async () => {
   const f = await fixture()
   f.commit()
   const include = [...f.ctx.loader.entries()].find(entry => entry.id === 'include')!
@@ -130,7 +135,12 @@ it('ignores dependency-only manifest changes and reloads a changed bundle list',
   writeFileSync(manifestPath, JSON.stringify(manifest))
   f.emit(2, manifestPath)
   await f.drain()
-  expect(update).not.toHaveBeenCalled()
+  expect(update).toHaveBeenCalledTimes(1)
+  writeFileSync(f.lockfilePath, 'lockfileVersion: 9\n')
+  f.emitLockfile()
+  await f.drain()
+  expect(update).toHaveBeenCalledTimes(2)
+  update.mockClear()
   const packageDir = join(f.dir, 'node_modules', 'added')
   mkdirSync(packageDir, { recursive: true })
   writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ name: 'added', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
@@ -144,6 +154,128 @@ it('ignores dependency-only manifest changes and reloads a changed bundle list',
   await f.drain()
   expect(update).toHaveBeenCalledOnce()
   expect([...f.ctx.loader.entries()].some(entry => entry.id === 'include:bundled')).toBe(true)
+})
+
+it('restarts a package plugin when its manifest changes after an external dependency update', async () => {
+  const f = await fixture()
+  f.commit()
+  const packageDir = join(f.dir, 'node_modules', 'local-pkg')
+  mkdirSync(packageDir, { recursive: true })
+  writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+    name: 'local-pkg', type: 'module', imports: { '#value': './v1.mjs' },
+  }))
+  writeFileSync(join(packageDir, 'v1.mjs'), "export const value = 'v1'\n")
+  writeFileSync(join(packageDir, 'index.mjs'), [
+    "import { value } from '#value'",
+    'export function apply(ctx) {',
+    "  ctx.get('profileTrace').push('start:' + value)",
+    "  ctx.effect(() => () => { ctx.get('profileTrace').push('stop:' + value) })",
+    "  ctx.provide('localProbe', value)",
+    '}',
+    '',
+  ].join('\n'))
+  const patch = JSON.parse(readFileSync(f.profile.patchPath, 'utf8')) as { insert: { id: string; name: string }[] }[]
+  patch[0]!.insert.push({ id: 'local', name: './node_modules/local-pkg/index.mjs' })
+  writeFileSync(f.profile.patchPath, JSON.stringify(patch))
+  f.emit(0, f.profile.patchPath)
+  await f.drain()
+  expect(f.ctx.get('localProbe')).toBe('v1')
+  expect(f.trace).toEqual(['start:v1'])
+
+  const manifestPath = join(f.dir, 'package.json')
+  const manifest = readProfileManifest('test', f.dir)
+  // A configuration-only manifest edit invalidates Node's manifest cache without restarting the plugin.
+  writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+    name: 'local-pkg', type: 'module', imports: { '#value': './v1.mjs' }, description: 'configuration only',
+  }))
+  manifest.dependencies = { 'local-pkg': '1.0.1' }
+  writeFileSync(manifestPath, JSON.stringify(manifest))
+  f.emit(2, manifestPath)
+  await f.drain()
+  expect(f.ctx.get('localProbe')).toBe('v1')
+  expect(f.trace).toEqual(['start:v1'])
+
+  // A resolver-field manifest change arrives with the profile dependency update.
+  writeFileSync(join(packageDir, 'v2.mjs'), "export const value = 'v2'\n")
+  writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+    name: 'local-pkg', type: 'module', imports: { '#value': './v2.mjs' }, description: 'updated manifest payload',
+  }))
+  manifest.dependencies = { 'local-pkg': '2.0.0' }
+  writeFileSync(manifestPath, JSON.stringify(manifest))
+  f.emit(2, manifestPath)
+  await f.drain()
+  expect(f.ctx.get('localProbe')).toBe('v2')
+  expect(f.trace).toEqual(['start:v1', 'stop:v1', 'start:v2'])
+
+  // A lockfile-only trigger picks up a changed loaded module without a manifest change.
+  writeFileSync(join(packageDir, 'v2.mjs'), "export const value = 'v2-updated-longer'\n")
+  writeFileSync(f.lockfilePath, 'lockfileVersion: 9\nimporters: {}\n')
+  f.emitLockfile()
+  await f.drain()
+  expect(f.ctx.get('localProbe')).toBe('v2-updated-longer')
+  expect(f.trace).toEqual(['start:v1', 'stop:v1', 'start:v2', 'stop:v2', 'start:v2-updated-longer'])
+})
+
+it('reloads a linked package rebuild without a profile manifest change', async () => {
+  const f = await fixture()
+  f.commit()
+  const linkedTarget = join(f.home, 'linked-pkg')
+  mkdirSync(join(linkedTarget, 'lib'), { recursive: true })
+  writeFileSync(join(linkedTarget, 'package.json'), JSON.stringify({
+    name: 'linked-pkg', type: 'module', exports: './index.mjs',
+  }))
+  writeFileSync(join(linkedTarget, 'lib', 'value.mjs'), "export const value = 'linked-v1'\n")
+  writeFileSync(join(linkedTarget, 'index.mjs'), "import { value } from './lib/value.mjs'\nexport function apply(ctx) { ctx.provide('linkedProbe', value) }\n")
+  mkdirSync(join(f.dir, 'node_modules'), { recursive: true })
+  symlinkSync(linkedTarget, join(f.dir, 'node_modules', 'linked-pkg'), process.platform === 'win32' ? 'junction' : 'dir')
+  const patch = JSON.parse(readFileSync(f.profile.patchPath, 'utf8')) as { insert: { id: string; name: string }[] }[]
+  patch[0]!.insert.push({ id: 'linked', name: 'linked-pkg' })
+  writeFileSync(f.profile.patchPath, JSON.stringify(patch))
+  const beforeLinkedWatch = watchers.length
+  f.emit(0, f.profile.patchPath)
+  await f.drain()
+  expect(f.ctx.get('linkedProbe')).toBe('linked-v1')
+  expect(watchers.length).toBe(beforeLinkedWatch + 1)
+  const linkedWatcher = watchers.at(-1)!
+  writeFileSync(join(linkedTarget, 'lib', 'value.mjs'), "export const value = 'linked-v2-rebuilt'\n")
+  await f.ctx.hmr.runExclusive(async () => { linkedWatcher.emit('change', 'lib/value.mjs') })
+  await vi.waitFor(() => { expect(f.ctx.get('linkedProbe')).toBe('linked-v2-rebuilt') }, { timeout: 2000, interval: 25 })
+  await f.drain()
+  expect(f.ctx.get('linkedProbe')).toBe('linked-v2-rebuilt')
+})
+
+it('restarts a profile-local plugin when the profile manifest resolver fields change', async () => {
+  const f = await fixture()
+  f.commit()
+  writeFileSync(join(f.dir, 'v1.mjs'), "export const value = 'profile-v1'\n")
+  writeFileSync(join(f.dir, 'v2.mjs'), "export const value = 'profile-v2'\n")
+  writeFileSync(join(f.dir, 'local.mjs'), [
+    "import { value } from '#local'",
+    'export function apply(ctx) {',
+    "  ctx.get('profileTrace').push('start:' + value)",
+    "  ctx.effect(() => () => { ctx.get('profileTrace').push('stop:' + value) })",
+    "  ctx.provide('profileLocalProbe', value)",
+    '}',
+    '',
+  ].join('\n'))
+  const manifestPath = join(f.dir, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+  manifest.imports = { '#local': './v1.mjs' }
+  writeFileSync(manifestPath, JSON.stringify(manifest))
+  const patch = JSON.parse(readFileSync(f.profile.patchPath, 'utf8')) as { insert: { id: string; name: string }[] }[]
+  patch[0]!.insert.push({ id: 'local', name: './local.mjs' })
+  writeFileSync(f.profile.patchPath, JSON.stringify(patch))
+  f.emit(0, f.profile.patchPath)
+  await f.drain()
+  expect(f.ctx.get('profileLocalProbe')).toBe('profile-v1')
+  expect(f.trace).toEqual(['start:profile-v1'])
+
+  manifest.imports = { '#local': './v2.mjs' }
+  writeFileSync(manifestPath, JSON.stringify(manifest))
+  f.emit(2, manifestPath)
+  await f.drain()
+  expect(f.ctx.get('profileLocalProbe')).toBe('profile-v2')
+  expect(f.trace).toEqual(['start:profile-v1', 'stop:profile-v1', 'start:profile-v2'])
 })
 
 it('cancels queued reloads when the application exits before readiness', async () => {

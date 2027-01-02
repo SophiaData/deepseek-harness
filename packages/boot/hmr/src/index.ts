@@ -9,7 +9,8 @@ import { FSWatcher, watch, type ChokidarOptions } from 'chokidar'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import {
-  readProfileManifest, readProfilePatches, recomposeProfile, PROFILE_PATCH_FILENAME, type RuntimeResolution,
+  readProfilePatches, recomposeProfile, PROFILE_PATCH_FILENAME,
+  type ProfileContext, type RuntimeResolution,
 } from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-cmdline'
 import { handleError } from './error.ts'
@@ -258,6 +259,15 @@ class Hmr extends Service {
   private readonly configPaths = new Set<string>()
   private readonly manifests = new PackageManifests()
   private readonly files = new ModuleFiles()
+  /** Identity of loaded package manifests below the profile roots, compared alongside loaded modules. */
+  private readonly packageFiles = new ModuleFiles()
+  /** Module-relevant fields of each loaded package manifest, keyed by manifest URL. */
+  private packageManifestSignatures = new Map<string, string | undefined>()
+  /** Input fingerprint of the profile package manifest, lockfile, and patch files after the last recomposition. */
+  private profileInputs: string | undefined
+  private profileLinkedRefresh: (() => Promise<void>) | undefined
+  private scheduleLinkedProfileRefresh: (() => void) | undefined
+  private readonly linkedWatchers = new Map<string, FSWatcher>()
   /** Every module statically reachable from the process entry point, including those under node_modules; collected on first use. */
   private hostModules!: () => Promise<Set<string>>
 
@@ -359,6 +369,9 @@ class Hmr extends Service {
     yield async () => {
       this.closing = true
       await this.watcher?.close()
+      const linked = [...this.linkedWatchers.values()]
+      this.linkedWatchers.clear()
+      await Promise.allSettled(linked.map(watcher => watcher.close()))
       // A configuration reload may remove its own HMR entry.
       if (!this.executing.getStore()) await this.operations
       this.manifests.dispose()
@@ -373,7 +386,12 @@ class Hmr extends Service {
       const unsubscribe = ready.onReady(() => {
         // Plugins started with the application are recorded; modules loaded later are compared by modification time.
         try {
-          this.files.observe(this.profileModules(profileRoots(profile.dir)))
+          const roots = profileRoots(profile.dir)
+          const modules = this.profileModules(roots)
+          this.files.observe(modules)
+          const manifests = this.profileManifests(roots, modules)
+          this.packageFiles.observe(manifests)
+          this.packageManifestSignatures = new Map(manifests.map(url => [url, manifestSignature(fileURLToPath(url))]))
         } catch (error) {
           // Without a first record, modules are compared by modification time against this HMR instance’s creation time.
           this.ctx.logger.warn(error)
@@ -382,36 +400,28 @@ class Hmr extends Service {
       })
       yield () => { unsubscribe(); started.resolve(false); return Promise.resolve() }
       const manifestPath = join(profile.dir, 'package.json')
+      const lockfilePath = join(profile.dir, PROFILE_LOCKFILE)
       // A file named by several layers or repeated `--patch` options, under any spelling, is watched and compared once.
-      const canonicalFiles = new Set<string>()
-      const patchFiles = [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME), ...profile.overlayPaths].filter((filename) => {
-        const canonical = canonicalPath(filename)
-        if (canonicalFiles.has(canonical)) return false
-        canonicalFiles.add(canonical)
-        return true
-      })
-      let lastInputs: string | undefined
-      let lastBundles = JSON.stringify(profile.startedBundles)
-      const refresh = async (manifestOnly: boolean): Promise<void> => {
-        const bundles = JSON.stringify(readProfileManifest('dsh', profile.dir).dsh?.profile?.bundles ?? [])
-        if (manifestOnly && bundles === lastBundles) return
-        const inputs = JSON.stringify([bundles, ...patchFiles.map((filename) => {
-          try { return readFileSync(filename, 'utf8') }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-            throw error
-          }
-        })])
-        if (inputs === lastInputs) return
+      const patchFiles = profilePatchFiles(profile)
+      const refresh = async (force = false): Promise<void> => {
+        const inputs = profileInputSignature(profile, patchFiles)
+        if (!force && inputs === this.profileInputs) return
         const { warnings, pending, restartReason } = await this.reconcileProfile()
         if (restartReason !== undefined) this.ctx.logger.warn('restart required: %s', restartReason)
         if (pending.length > 0) this.ctx.logger.warn('changed modules keep running their previous code until a restart: %o', pending)
-        lastInputs = inputs
-        lastBundles = bundles
         for (const diagnostic of warnings) this.ctx.logger.warn(diagnostic)
       }
-      for (const filename of patchFiles) await this.watchConfig(filename, () => refresh(false))
-      await this.watchConfig(manifestPath, () => refresh(true))
+      this.profileLinkedRefresh = () => this.runReload(() => refresh(true))
+      this.scheduleLinkedProfileRefresh = this.ctx.debounce(() => {
+        if (this.closing) return
+        this.executing.exit(() => {
+          void this.profileLinkedRefresh?.().catch((error: unknown) => { this.ctx.logger.warn(error) })
+        })
+      }, this.config.debounce)
+      for (const filename of patchFiles) await this.watchConfig(filename, () => refresh())
+      await this.watchConfig(manifestPath, () => refresh())
+      await this.watchConfig(lockfilePath, () => refresh())
+      this.syncLinkedWatchers(profile.dir)
     }
 
     const { loader } = this.ctx
@@ -788,6 +798,57 @@ class Hmr extends Service {
     }
   }
 
+  /** Every package manifest consulted by loaded modules below the profile roots. */
+  private profileManifests(roots: readonly string[], modules = this.profileModules(roots)): string[] {
+    const urls = new Set<string>()
+    for (const url of modules) {
+      for (const manifest of packageManifests(url, roots)) urls.add(pathToFileURL(manifest).href)
+    }
+    return [...urls]
+  }
+
+  /**
+   * Watch linked package target directories so a rebuild of a linked workspace package triggers profile reconciliation.
+   * @param profileDir Owning profile directory.
+   */
+  private syncLinkedWatchers(profileDir: string): void {
+    const schedule = this.scheduleLinkedProfileRefresh
+    if (this.closing || schedule === undefined) return
+    let roots: string[]
+    try {
+      roots = linkedProfileRoots(profileDir)
+    } catch (error) {
+      this.ctx.logger.warn(error)
+      return
+    }
+    const wanted = new Set(roots)
+    for (const [root, watcher] of this.linkedWatchers) {
+      if (wanted.has(root)) continue
+      this.linkedWatchers.delete(root)
+      void watcher.close().catch((error: unknown) => { this.ctx.logger.warn(error) })
+    }
+    for (const root of roots) {
+      if (this.linkedWatchers.has(root)) continue
+      // Watchers created inside a reconciliation must not inherit its transaction context.
+      const watcher = this.executing.exit(() => {
+        const directory = root.slice(0, -1)
+        const match = picomatch(this.config.ignored)
+        const created = watch(directory, {
+          ...this.config,
+          cwd: directory,
+          ignored: path => match(relative(directory, path)),
+          ignoreInitial: true,
+        })
+        created.on('change', schedule)
+        created.on('add', schedule)
+        created.on('unlink', schedule)
+        created.on('error', (error) => { this.ctx.logger.warn(error) })
+        return created
+      })
+      this.linkedWatchers.set(root, watcher)
+    }
+  }
+
   /** Loaded `file:` modules below the given profile roots. */
   private profileModules(roots: readonly string[]): string[] {
     return [...this.loadedUrls()].filter((url) => {
@@ -943,23 +1004,61 @@ class Hmr extends Service {
     // Read while the packages are still on disk, so a removed link's target is known in its real spellings.
     const mapped = mappedDirectories(this.ownerContext.get('pluginPackages')?.resolution)
     let comparison: ProfileComparison | undefined
+    let manifestComparison: ProfileManifestComparison | undefined
     let comparedAt = 0
+    let inputs: string | undefined
     let pending: PendingModule[] = []
     try {
+      try { inputs = profileInputSignature(profile, profilePatchFiles(profile)) }
+      catch (error) { this.ctx.logger.warn(error) }
       const patches = readProfilePatches('dsh', profile)
       comparedAt = this.files.now()
       // A failed comparison keeps every record, so the next recomposition compares the same modules again.
-      comparison = await this.contained('comparing loaded modules with disk', () => {
+      const probe = await this.contained('comparing loaded modules and manifests with disk', () => {
         const roots = profileRoots(profile.dir)
-        return Promise.resolve({ roots, ...this.files.compare(this.profileModules(roots)) })
+        const modules = this.profileModules(roots)
+        const manifestUrls = this.profileManifests(roots, modules)
+        return Promise.resolve({
+          roots,
+          modules,
+          ...this.files.compare(modules),
+          manifestUrls,
+          manifestFiles: this.packageFiles.compare(manifestUrls),
+        })
       }, undefined)
+      comparison = probe === undefined ? undefined : { roots: probe.roots, stale: probe.stale, seen: probe.seen }
+      manifestComparison = probe === undefined
+        ? undefined
+        : { roots: probe.roots, urls: probe.manifestUrls, stale: probe.manifestFiles.stale, seen: probe.manifestFiles.seen }
+      const stale = new Set(comparison?.stale ?? [])
+      const rootManifests = new Set(realSpellings(profile.dir).map(root => join(root, 'package.json')))
+      for (const url of manifestComparison?.stale ?? []) {
+        const manifest = fileURLToPath(url)
+        this.manifests.invalidate(manifest)
+        if (probe === undefined) continue
+        // Only resolver fields, package name, dependencies, or the DSH declaration require re-importing loaded modules.
+        const current = manifestSignature(manifest)
+        const previous = this.packageManifestSignatures.get(url)
+        if (previous !== undefined && previous === current) continue
+        if (rootManifests.has(manifest)) {
+          // The profile manifest owns modules whose nearest package scope is the profile, not packages under node_modules.
+          for (const moduleUrl of probe.modules) {
+            if (moduleUrl.startsWith('file:') && packageManifests(moduleUrl, probe.roots)[0] === manifest) stale.add(moduleUrl)
+          }
+          continue
+        }
+        const directory = dirname(manifest) + sep
+        for (const moduleUrl of probe.modules) {
+          if (moduleUrl.startsWith('file:') && fileURLToPath(moduleUrl).startsWith(directory)) stale.add(moduleUrl)
+        }
+      }
       // Changed modules stay stale until replaced, including when the generation cannot be applied.
-      pending = [...comparison?.stale ?? []].map(url => ({ url, reason: 'module-comparison' }))
+      pending = [...stale].map(url => ({ url, reason: 'module-comparison' }))
       const compared = comparison
       const unavailable = !this.hasEsmCache()
       if (!unavailable && compared !== undefined && pending.length > 0) {
         pending = await this.contained('planning module replacement', async () => {
-          const plan = await this.planReplacement(compared.stale, compared.roots)
+          const plan = await this.planReplacement(stale, compared.roots)
           await this.stopPlanned(plan)
           return plan.pending
         }, pending)
@@ -979,6 +1078,8 @@ class Hmr extends Service {
         }))
       }, undefined)
       const result = await recomposeProfile(this.ownerContext[Context.root], patches, 'dsh', { requiredIds, running })
+      if (inputs !== undefined) this.profileInputs = inputs
+      this.syncLinkedWatchers(profile.dir)
       const restartReason = compared === undefined || unavailable ? 'module-comparison' : result.restartReason
       return { warnings: result.warnings, pending, ...restartReason === undefined ? {} : { restartReason } }
     } finally {
@@ -993,6 +1094,13 @@ class Hmr extends Service {
         const urls = this.profileModules(recorded.roots)
         this.files.observe(urls, { seen: recorded.seen, retained: new Set(pending.map(({ url }) => url)), at: comparedAt })
       }, undefined)
+      await this.contained('recording loaded package manifests', () => {
+        const recordedManifests = manifestComparison
+        if (recordedManifests === undefined) return
+        const urls = this.profileManifests(recordedManifests.roots)
+        this.packageFiles.observe(urls, { seen: recordedManifests.seen, at: comparedAt })
+        this.packageManifestSignatures = new Map(urls.map(url => [url, manifestSignature(fileURLToPath(url))]))
+      }, undefined)
     }
   }
 }
@@ -1000,6 +1108,14 @@ class Hmr extends Service {
 /** Loaded profile modules compared with disk, with the roots that bound them. */
 interface ProfileComparison {
   roots: string[]
+  stale: Set<string>
+  seen: Map<string, string | undefined>
+}
+
+/** Loaded package manifests compared with disk, with the roots that bound them. */
+interface ProfileManifestComparison {
+  roots: string[]
+  urls: string[]
   stale: Set<string>
   seen: Map<string, string | undefined>
 }
@@ -1128,6 +1244,92 @@ function packageManifests(url: string, roots: readonly string[]): string[] {
     if (existsSync(candidate)) manifests.push(candidate)
   }
   return manifests
+}
+
+/** Package manifest fields whose change requires loaded modules of that package to re-import. */
+function manifestSignature(manifest: string): string | undefined {
+  let text: string
+  try {
+    text = readFileSync(manifest, 'utf8')
+  } catch (_error) {
+    // A removed or unreadable manifest no longer supplies package configuration.
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    return JSON.stringify({
+      name: parsed.name,
+      main: parsed.main,
+      type: parsed.type,
+      exports: parsed.exports,
+      imports: parsed.imports,
+      dependencies: parsed.dependencies,
+      dsh: parsed.dsh,
+    })
+  } catch (_invalidJson) {
+    // Malformed manifests still change from one payload to another.
+    return text
+  }
+}
+
+/** Profile package lockfile name watched for external dependency updates. */
+const PROFILE_LOCKFILE = 'pnpm-lock.yaml'
+
+/** Deduplicated profile patch files watched for configuration changes, in application order. */
+function profilePatchFiles(profile: ProfileContext): string[] {
+  const canonicalFiles = new Set<string>()
+  return [profile.patchPath, join(profile.home, PROFILE_PATCH_FILENAME), ...profile.overlayPaths].filter((filename) => {
+    const canonical = canonicalPath(filename)
+    if (canonicalFiles.has(canonical)) return false
+    canonicalFiles.add(canonical)
+    return true
+  })
+}
+
+/** Read optional UTF-8 file content, treating a missing file as null and propagating other failures. */
+function readOptionalText(filename: string): string | null {
+  try {
+    return readFileSync(filename, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+/** Fingerprint the profile manifest, lockfile, and patch files that determine the live composition. */
+function profileInputSignature(profile: ProfileContext, patchFiles: readonly string[]): string {
+  return JSON.stringify([
+    readFileSync(join(profile.dir, 'package.json'), 'utf8'),
+    readOptionalText(join(profile.dir, PROFILE_LOCKFILE)),
+    ...patchFiles.map(readOptionalText),
+  ])
+}
+
+/** Native canonical path used to group duplicate short and long spellings of one directory. */
+function nativeRealPath(path: string): string {
+  const native: unknown = Reflect.get(realpathSync, 'native')
+  if (typeof native === 'function') {
+    try { return String(Reflect.apply(native, realpathSync, [path])) } catch (_error) {
+      // Fall through to the JavaScript realpath for a path the native call cannot resolve.
+    }
+  }
+  try { return realpathSync(path) } catch (_error) { return path }
+}
+
+/** Linked package target directories below the profile's `node_modules`, excluding the profile directory itself. */
+function linkedProfileRoots(dir: string): string[] {
+  const profile = realSpellings(dir).map(root => root + sep)
+  const seen = new Set<string>()
+  const roots: string[] = []
+  for (const root of profileRoots(dir)) {
+    // pnpm links installed packages to store directories inside the profile; only targets outside it are linked packages.
+    if (profile.some(base => root.startsWith(base))) continue
+    const key = nativeRealPath(root.slice(0, -1))
+    if (seen.has(key)) continue
+    seen.add(key)
+    roots.push(root)
+  }
+  return roots
 }
 
 namespace Hmr {
